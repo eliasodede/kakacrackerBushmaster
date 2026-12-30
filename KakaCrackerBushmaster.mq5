@@ -1,8 +1,56 @@
 #property copyright "KakaCrackerBushmaster"
 #property tester_file "MT5AutoTrader\\instruments.csv"
-#property version   "5.00"
+#property version   "5.20"
 
 bool g_autoLot = true;
+ENUM_TIMEFRAMES g_signalTF = PERIOD_M1;
+int g_targetMinutes = 30;
+
+ENUM_TIMEFRAMES TargetBase()
+{
+   if(g_targetMinutes % 30 == 0) return PERIOD_M30;
+   if(g_targetMinutes % 15 == 0) return PERIOD_M15;
+   if(g_targetMinutes % 5 == 0) return PERIOD_M5;
+   return PERIOD_M1;
+}
+
+int TargetBars(const string symbol, const int count, MqlRates &out[])
+{
+   ENUM_TIMEFRAMES base = TargetBase();
+   int factor = g_targetMinutes * 60 / PeriodSeconds(base);
+   if(factor == 1) return CopyRates(symbol, base, 1, count, out);
+   MqlRates src[];
+   int n = CopyRates(symbol, base, 0, (count + 2) * factor, src);
+   ArrayResize(out, 0);
+   if(n <= 0) return 0;
+   long size = g_targetMinutes * 60;
+   long now = (long)TimeTradeServer();
+   long forming = now - (now % 86400) % size;
+   int made = 0;
+   ArrayResize(out, n);
+   for(int k = 0; k < n; k++)
+   {
+      long t = (long)src[k].time;
+      long start = t - (t % 86400) % size;
+      if(start >= forming) break;
+      if(made == 0 || (long)out[made - 1].time != start)
+      {
+         out[made] = src[k];
+         out[made].time = (datetime)start;
+         made++;
+         continue;
+      }
+      out[made - 1].high = MathMax(out[made - 1].high, src[k].high);
+      out[made - 1].low = MathMin(out[made - 1].low, src[k].low);
+      out[made - 1].close = src[k].close;
+   }
+
+   int first = MathMax(1, made - count);
+   for(int k = first; k < made; k++) out[k - first] = out[k];
+   made = MathMax(0, made - first);
+   ArrayResize(out, made);
+   return made;
+}
 
 struct SInstrumentConfig
 {
@@ -383,13 +431,13 @@ public:
 
    int CreateNative(const string symbol)
    {
-      return iAMA(symbol, PERIOD_M1, m_period, m_fast, m_slow, 0, m_price);
+      return iAMA(symbol, g_signalTF, m_period, m_fast, m_slow, 0, m_price);
    }
 
    int CreateReference(const string symbol)
    {
       if(m_reference == "") return INVALID_HANDLE;
-      return iCustom(symbol, PERIOD_M1, m_reference, m_period, m_fast, m_slow, 0, m_price);
+      return iCustom(symbol, g_signalTF, m_reference, m_period, m_fast, m_slow, 0, m_price);
    }
 
    void Release(const int handle)
@@ -400,14 +448,14 @@ public:
    bool ReadClosed(const string symbol, const int handle, MqlRates &bar, double &ama)
    {
       if(handle == INVALID_HANDLE) return false;
-      datetime before = iTime(symbol, PERIOD_M1, 0);
-      if(before == 0 || BarsCalculated(handle) < Bars(symbol, PERIOD_M1)) return false;
+      datetime before = iTime(symbol, g_signalTF, 0);
+      if(before == 0 || BarsCalculated(handle) < Bars(symbol, g_signalTF)) return false;
 
       MqlRates rates[];
       double values[];
-      if(CopyRates(symbol, PERIOD_M1, 1, 1, rates) != 1) return false;
+      if(CopyRates(symbol, g_signalTF, 1, 1, rates) != 1) return false;
       if(CopyBuffer(handle, 0, 1, 1, values) != 1) return false;
-      if(iTime(symbol, PERIOD_M1, 0) != before) return false;
+      if(iTime(symbol, g_signalTF, 0) != before) return false;
       if(values[0] == EMPTY_VALUE || values[0] <= 0.0) return false;
 
       bar = rates[0];
@@ -418,11 +466,11 @@ public:
    bool ReadSeries(const string symbol, const int handle, const int count, MqlRates &rates[], double &values[])
    {
       if(handle == INVALID_HANDLE || count < 1) return false;
-      datetime before = iTime(symbol, PERIOD_M1, 0);
-      if(before == 0 || BarsCalculated(handle) < Bars(symbol, PERIOD_M1)) return false;
-      if(CopyRates(symbol, PERIOD_M1, 1, count, rates) != count) return false;
+      datetime before = iTime(symbol, g_signalTF, 0);
+      if(before == 0 || BarsCalculated(handle) < Bars(symbol, g_signalTF)) return false;
+      if(CopyRates(symbol, g_signalTF, 1, count, rates) != count) return false;
       if(CopyBuffer(handle, 0, 1, count, values) != count) return false;
-      return iTime(symbol, PERIOD_M1, 0) == before;
+      return iTime(symbol, g_signalTF, 0) == before;
    }
 
    ENUM_AMA_CHECK Compare(const string symbol, const int native, const int reference,
@@ -430,7 +478,7 @@ public:
    {
       maxDiffPoints = 0.0;
       if(reference == INVALID_HANDLE) return CHECK_UNAVAILABLE;
-      int bars = Bars(symbol, PERIOD_M1);
+      int bars = Bars(symbol, g_signalTF);
       if(bars <= m_compareBars || BarsCalculated(native) < bars || BarsCalculated(reference) < bars)
          return CHECK_PENDING;
 
@@ -727,7 +775,7 @@ private:
    void Replay(const int i, CAMAEngine &ama, CTradeLogger &logger)
    {
       string symbol = m_state[i].cfg.symbol;
-      int count = (int)MathMin(m_historyBars, Bars(symbol, PERIOD_M1) - 1);
+      int count = (int)MathMin(m_historyBars, Bars(symbol, g_signalTF) - 1);
       MqlRates rates[];
       double values[];
       if(!ama.ReadSeries(symbol, m_state[i].amaHandle, count, rates, values)) return;
@@ -864,27 +912,27 @@ public:
          m_state[i].tickTime = tickTime;
          m_state[i].spreadPoints = MathRound((ask - bid) / m_state[i].point);
 
-         datetime open30 = iTime(symbol, PERIOD_M30, 0);
+         datetime open30 = iTime(symbol, TargetBase(), 0);
          if(open30 > 0 && open30 != m_state[i].lastM30Open)
          {
-            MqlRates bar30;
-            if(data.ReadLastClosed(symbol, PERIOD_M30, bar30))
+            MqlRates last[];
+            if(TargetBars(symbol, 1, last) == 1)
             {
-               m_state[i].m30 = bar30;
+               m_state[i].m30 = last[0];
                m_state[i].hasM30 = true;
                m_state[i].lastM30Open = open30;
             }
          }
 
-         if(Bars(symbol, PERIOD_M1) < m_minBars)
+         if(Bars(symbol, g_signalTF) < m_minBars)
          {
             datetime request[];
-            CopyTime(symbol, PERIOD_M1, 0, m_minBars, request);
-            SetStatus(i, "LOADING M1 HISTORY", logger);
+            CopyTime(symbol, g_signalTF, 0, m_minBars, request);
+            SetStatus(i, "LOADING HISTORY", logger);
             continue;
          }
 
-         datetime open1 = iTime(symbol, PERIOD_M1, 0);
+         datetime open1 = iTime(symbol, g_signalTF, 0);
          if(open1 > 0 && open1 != m_state[i].lastM1Open)
          {
             MqlRates bar1;
@@ -1071,6 +1119,11 @@ double MarginLot(const double riskLot, const double room, const double marginPer
    if(riskLot <= 0.0 || room <= 0.0 || marginPerLot <= 0.0 || step <= 0.0) return 0.0;
    double lot = MathMin(riskLot, MathFloor(room / marginPerLot / step + 0.000001) * step);
    return lot < minLot - 0.000001 ? 0.0 : lot;
+}
+
+int TrailWaitSeconds(const int requests)
+{
+   return requests < 500 ? 0 : (requests < 1000 ? 10 : 60);
 }
 
 bool LossLimitHit(const double baseline, const double equity, const double capital, const double pct)
@@ -1320,6 +1373,9 @@ struct STradeSettings
    bool               minLotOverCap;
    bool               manageManual;
    bool               firstOrderWins;
+   int                maxTrades;
+   int                maxRequests;
+   int                hardRequests;
    int                expiryBars;
    int                sessionStart;
    int                sessionEnd;
@@ -1351,6 +1407,7 @@ private:
    bool                 m_dayStopLogged;
    long                 m_armed;
    uint                 m_retcode;
+   datetime             m_failedAt;
    datetime             m_newsRetry;
    long                 m_guardSince;
 
@@ -1397,8 +1454,17 @@ private:
       return NormalizeDouble(tick > 0.0 ? MathRound(price / tick) * tick : price, digits);
    }
 
+   string RequestName()
+   {
+      return Flag("req_" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + "_" +
+                  IntegerToString((long)TimeTradeServer() / 86400));
+   }
+
    bool Send(MqlTradeRequest &request, const string what, CTradeLogger &logger)
    {
+
+      if(Requests() >= m_set.hardRequests && TimeTradeServer() < m_failedAt + 30) return false;
+      GlobalVariableSet(RequestName(), Requests() + 1);
       MqlTradeResult result;
       ZeroMemory(result);
       ResetLastError();
@@ -1406,6 +1472,7 @@ private:
       m_retcode = result.retcode;
       bool ok = sent && (result.retcode == TRADE_RETCODE_DONE || result.retcode == TRADE_RETCODE_PLACED ||
                          result.retcode == TRADE_RETCODE_DONE_PARTIAL);
+      if(!ok) m_failedAt = TimeTradeServer();
       logger.Event(ok ? "TRADE" : "ERROR", request.symbol, what + (ok ? " done" : " FAILED") + " retcode=" +
                    IntegerToString(result.retcode) + " " + result.comment + " error=" + IntegerToString(GetLastError()));
       return ok;
@@ -1699,7 +1766,7 @@ private:
       if(stop <= 0.0)
       {
          MqlRates m1[];
-         if(CopyRates(symbol, PERIOD_M1, 1, 300, m1) < 20) return false;
+         if(CopyRates(symbol, g_signalTF, 1, 300, m1) < 20) return false;
          double swing = StopSwing(m1, d, entry, m_set.m1Left, m_set.m1Right);
          if(swing <= 0.0) return false;
          double bid = SymbolInfoDouble(symbol, SYMBOL_BID), ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
@@ -1887,6 +1954,16 @@ private:
          request.symbol = symbol;
          request.sl = wanted;
          request.tp = runner ? 0.0 : brokerTp;
+
+         bool essential = current <= 0.0 || removeTp || (d * (entry - current) > 0.0 && d * (wanted - entry) >= 0.0);
+         if(!essential)
+         {
+            int made = Requests();
+            if(made >= m_set.hardRequests) continue;
+            if(GlobalVariableCheck(Flag("mod_" + id)) &&
+               (long)TimeTradeServer() - (long)GlobalVariableGet(Flag("mod_" + id)) < TrailWaitSeconds(made)) continue;
+         }
+         GlobalVariableSet(Flag("mod_" + id), (double)TimeTradeServer());
          if(Send(request, "set stop loss to " + DoubleToString(wanted, (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS)), logger))
             GlobalVariableSet(Flag("last_" + id), wanted);
          else m_plan[i].stopRetryAt = TimeTradeServer() + 10;
@@ -2036,9 +2113,9 @@ private:
       }
 
       MqlRates m1[];
-      if(CopyRates(symbol, PERIOD_M1, 1, 300, m1) < 20) return "no M1 history for stop loss";
+      if(CopyRates(symbol, g_signalTF, 1, 300, m1) < 20) return "no signal-chart history for stop loss";
       double swing = StopSwing(m1, d, entry, m_set.m1Left, m_set.m1Right);
-      if(swing <= 0.0) return "no confirmed M1 swing for stop loss";
+      if(swing <= 0.0) return "no confirmed swing for stop loss";
       double stop = Normalize(symbol, swing - d * (spread + stopBuffer * point));
       if(MathAbs(entry - stop) <= stops + spread) return "stop loss too close for the broker";
 
@@ -2056,13 +2133,15 @@ private:
             return "minimum lot risks " + DoubleToString(100.0 * minLot * perLot / base, 2) + "%, above the cap";
       }
       if(m_set.firstOrderWins && HasManual(symbol)) return "your manual order on this symbol came first";
+      if(Requests() >= m_set.maxRequests) return "daily request limit reached";
+      if(TradesToday() >= m_set.maxTrades) return "daily trade limit reached";
       CLotSizeManager lots;
       string lotReason = "";
       if(!lots.Validate(symbol, lot, lotReason)) return "lot " + lotReason;
 
       MqlRates m30[];
       double structure = 0.0;
-      if(CopyRates(symbol, PERIOD_M30, 1, m_set.m30Bars, m30) >= 10)
+      if(TargetBars(symbol, m_set.m30Bars, m30) >= 10)
       {
          double targets[];
          StructureTargets(m30, d, entry + d * stops, m_set.m30Left, m_set.m30Right, targets, m_set.patternOnly);
@@ -2126,7 +2205,7 @@ private:
       string symbol = st.cfg.symbol;
       MqlRates bars[];
       double amas[];
-      bool two = CopyRates(symbol, PERIOD_M1, 1, 2, bars) == 2 && CopyBuffer(st.amaHandle, 0, 1, 2, amas) == 2;
+      bool two = CopyRates(symbol, g_signalTF, 1, 2, bars) == 2 && CopyBuffer(st.amaHandle, 0, 1, 2, amas) == 2;
       for(int k = OrdersTotal() - 1; k >= 0; k--)
       {
          ulong ticket = OrderGetTicket(k);
@@ -2135,10 +2214,10 @@ private:
          long age = (long)(TimeTradeServer() - (datetime)OrderGetInteger(ORDER_TIME_SETUP));
          string why = "";
 
-         if(two && bars[1].time + 60 > (datetime)OrderGetInteger(ORDER_TIME_SETUP) &&
+         if(two && bars[1].time + PeriodSeconds(g_signalTF) > (datetime)OrderGetInteger(ORDER_TIME_SETUP) &&
             TwoClosedAcross(d, bars[0].close, amas[0], bars[1].close, amas[1]))
             why = "two candles closed back across the AMA";
-         else if(m_set.expiryBars > 0 && age >= m_set.expiryBars * 60)
+         else if(m_set.expiryBars > 0 && age >= m_set.expiryBars * PeriodSeconds(g_signalTF))
             why = "expired";
          else if(Exposure(symbol, -d, false) > 0)
             why = "opposite manual or other-EA trade";
@@ -2149,9 +2228,9 @@ private:
       {
          if(VirtualPrice(symbol, side) <= 0.0) continue;
          datetime when = (datetime)GlobalVariableGet(VirtualTime(symbol, side));
-         bool across = two && bars[1].time + 60 > when &&
+         bool across = two && bars[1].time + PeriodSeconds(g_signalTF) > when &&
                        TwoClosedAcross(side, bars[0].close, amas[0], bars[1].close, amas[1]);
-         if(across || (m_set.expiryBars > 0 && TimeTradeServer() - when >= m_set.expiryBars * 60))
+         if(across || (m_set.expiryBars > 0 && TimeTradeServer() - when >= m_set.expiryBars * PeriodSeconds(g_signalTF)))
             ClearVirtual(symbol, side);
       }
    }
@@ -2184,7 +2263,7 @@ private:
    }
 
 public:
-   CTradeManager() { m_armed = 0; m_guardSince = 0; m_newsRetry = 0; }
+   CTradeManager() { m_armed = 0; m_guardSince = 0; m_newsRetry = 0; m_failedAt = 0; }
 
    double Capital()
    {
@@ -2415,6 +2494,23 @@ public:
 
    double DayBase() { return m_daily.Baseline > 0.0 ? m_daily.Baseline : AccountInfoDouble(ACCOUNT_EQUITY); }
 
+   int Requests() { return GlobalVariableCheck(RequestName()) ? (int)GlobalVariableGet(RequestName()) : 0; }
+
+   int TradesToday()
+   {
+      int n = OrdersTotal();
+      if(HistorySelect(TimeTradeServer() - TimeTradeServer() % 86400, TimeTradeServer() + 60))
+         for(int k = 0; k < HistoryDealsTotal(); k++)
+            if(HistoryDealGetInteger(HistoryDealGetTicket(k), DEAL_ENTRY) == DEAL_ENTRY_IN) n++;
+      return n;
+   }
+
+   string LimitLine()
+   {
+      return "Today: trades " + IntegerToString(TradesToday()) + "/" + IntegerToString(m_set.maxTrades) +
+             "  requests " + IntegerToString(Requests()) + "/" + IntegerToString(m_set.maxRequests);
+   }
+
    string DayLine()
    {
       return "Day start " + DoubleToString(m_daily.Baseline, 2) + "  day P/L " +
@@ -2524,7 +2620,7 @@ public:
       double bid = SymbolInfoDouble(symbol, SYMBOL_BID), ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
       double entry = d > 0 ? ask : bid;
       MqlRates m1[];
-      if(entry <= 0.0 || CopyRates(symbol, PERIOD_M1, 1, 300, m1) < 20) { cells[8] = "no data"; return; }
+      if(entry <= 0.0 || CopyRates(symbol, g_signalTF, 1, 300, m1) < 20) { cells[8] = "no data"; return; }
       double swing = StopSwing(m1, d, entry, m_set.m1Left, m_set.m1Right);
       if(swing <= 0.0) { cells[8] = "no swing stop"; return; }
       double buffer = st.cfg.slBufferPoints < 0.0 ? m_set.autoBuffer * (ask - bid) : st.cfg.slBufferPoints * st.point;
@@ -2861,7 +2957,7 @@ public:
       m_diagTime = GetTickCount();
       int rows = scanner.Count();
       Background(90 + rows * 34);
-      Cell("title", 12, 24, "DIAGNOSTICS - estimate at current price with M1 swing stop", clrGold);
+      Cell("title", 12, 24, "DIAGNOSTICS - estimate at current price with swing stop", clrGold);
       int x[10] = {12, 130, 190, 270, 360, 440, 520, 620, 730, 850};
       string head[10] = {"Symbol", "Lot", "Risk $", "Margin $", "Now %", "After %", "Min / Step",
                          "Tick size", "Tick value", "Result"};
@@ -2925,7 +3021,7 @@ public:
       Cell("conn", 312, 24, (connected ? "BROKER CONNECTED  " : "BROKER OFFLINE  ") +
            TimeToString(serverTime, TIME_DATE|TIME_SECONDS), connected ? clrLime : clrRed);
 
-      string head[MAT_COLUMNS] = {"Symbol", "Bid", "Ask", "Spread", "M1 bar / M30 bar", "M1 close", "M1 AMA",
+      string head[MAT_COLUMNS] = {"Symbol", "Bid", "Ask", "Spread", "Signal / target", "Close", "AMA",
                                   "vs AMA", "AMA chk", "Lot", "Status", "Last signal", "Today P/L"};
       for(int c = 0; c < MAT_COLUMNS; c++)
          Cell("h" + IntegerToString(c), ColumnX(c), 44, head[c], clrSilver);
@@ -2966,6 +3062,7 @@ public:
          for(int c = 0; c < MAT_COLUMNS; c++)
             Cell("r" + IntegerToString(r) + "c" + IntegerToString(c), ColumnX(c), 62 + r * 17, v[c], c == 12 && pl != 0.0 ? (pl > 0.0 ? clrLime : clrTomato) : clr);
       }
+      Cell("limits", 560, 140 + rows * 17, trader.LimitLine(), clrWhite);
       Cell("newsnow", 560, 118 + rows * 17, until == 0 ? "" : "NEWS TIME until " + TimeToString(until, TIME_MINUTES) +
            (trader.Armed() ? " - trades closed" : " - trading is OFF, nothing closed"), clrOrange);
       ChartRedraw(m_chart);
@@ -2987,6 +3084,15 @@ input long          InpMagic         = 5020250;
 input bool   InpManageManual        = true;
 
 input bool   InpFirstOrderWins      = true;
+
+input group "Type of time"
+input ENUM_TIMEFRAMES InpSignalTF   = PERIOD_M1;
+input int    InpTargetMinutes       = 30;
+
+input group "Daily activity limits"
+input int    InpMaxTradesDay        = 150;
+input int    InpMaxRequestsDay      = 1500;
+input int    InpHardRequestsDay     = 1800;
 
 input group "Risk per trade"
 input bool   InpAutoLot             = true;
@@ -3108,6 +3214,19 @@ int OnInit()
    if(!g_config.Load(InpConfigFile, list, g_logger))
       return INIT_FAILED;
 
+   if(InpSignalTF == PERIOD_CURRENT || PeriodSeconds(InpSignalTF) > 14400 || InpTargetMinutes > 1440 ||
+      InpTargetMinutes * 60 <= PeriodSeconds(InpSignalTF))
+   {
+      g_logger.Event("ERROR", "", "Type of time: signal chart up to H4; target minutes larger than it, at most 1440.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   g_signalTF = InpSignalTF;
+   g_targetMinutes = InpTargetMinutes;
+   if(InpMaxTradesDay < 1 || InpMaxRequestsDay < 1 || InpHardRequestsDay < InpMaxRequestsDay)
+   {
+      g_logger.Event("ERROR", "", "Daily activity limits: values above 0, hard requests not below max requests.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
    g_autoLot = InpAutoLot;
    if(InpAutoLot)
       for(int i = 0; i < ArraySize(list); i++) list[i].lot = -1.0;
@@ -3135,6 +3254,8 @@ int OnInit()
    t.maxRiskPct = InpMaxRiskPct;         t.commissionPerLot = InpCommissionPerLot;
    t.minLotOverCap = InpMinLotOverCap;
    t.manageManual = InpManageManual;
+   t.maxTrades = InpMaxTradesDay;        t.maxRequests = InpMaxRequestsDay;
+   t.hardRequests = InpHardRequestsDay;
    t.firstOrderWins = InpFirstOrderWins;
    t.patternOnly = InpTpPatternOnly;             t.expiryBars = InpPendingExpiryBars;
    t.sessionStart = InpSessionStartHour; t.sessionEnd = InpSessionEndHour;
